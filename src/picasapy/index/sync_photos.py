@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 from typing import NamedTuple
 
@@ -48,6 +49,7 @@ def _sync_folder(conn: sqlite3.Connection, scan: FolderScan) -> _FolderSyncResul
     nem szereplő) fotók száma (#209, a haladás-jelzéshez)."""
     # #459/5: a sikeres scan bizonyítja, hogy a mappa elérhető — az esetleges
     # offline jelölés magától elmúlik (a NAS visszatérése után nincs teendő).
+    _adopt_case_renamed_folder(conn, str(scan.path))
     folder_id = conn.execute(
         "INSERT INTO folders(path, has_ini, offline) VALUES (?, ?, 0) "
         "ON CONFLICT(path) DO UPDATE SET has_ini = excluded.has_ini,"
@@ -82,6 +84,7 @@ def _sync_folder(conn: sqlite3.Connection, scan: FolderScan) -> _FolderSyncResul
             (folder_id,),
         )
     }
+    _adopt_case_renamed_photos(conn, folder_id, existing, scan)
     document = _load_ini(scan)
     _sync_folder_hidden(conn, folder_id, scan, document)
     new_count = 0
@@ -146,6 +149,50 @@ def _sync_folder(conn: sqlite3.Connection, scan: FolderScan) -> _FolderSyncResul
         # üres sorként a könyvtárban.
         legacy("_remove_folder")(conn, scan.path)
     return _FolderSyncResult(new_count, scan.has_ini and document is None)
+
+
+#: True on file systems that ignore case (Windows): `Trip` and `trip` are the
+#: same folder there, so a case-only rename must not create a new row.
+_CASE_INSENSITIVE_FS = os.path.normcase("A") == "a"
+
+
+def _adopt_case_renamed_folder(conn: sqlite3.Connection, path: str) -> None:
+    """Case-only folder rename: keep the row (and its photo ids), fix the path.
+
+    SQLite `NOCASE` folds ASCII only; other letters keep the old behaviour."""
+    if not _CASE_INSENSITIVE_FS:
+        return
+    for row in conn.execute(
+        "SELECT id, path FROM folders WHERE path = ? COLLATE NOCASE AND path != ?",
+        (path, path),
+    ).fetchall():
+        if os.path.normcase(row["path"]) != os.path.normcase(path):
+            continue
+        conn.execute("UPDATE folders SET path = ? WHERE id = ?", (path, row["id"]))
+        conn.execute("DELETE FROM folder_scan_state WHERE path = ?", (row["path"],))
+
+
+def _adopt_case_renamed_photos(conn, folder_id: int, existing: dict, scan) -> None:
+    """Case-only file rename: keep the photo row (ids, manual dates, faces)."""
+    if not _CASE_INSENSITIVE_FS:
+        return
+    wanted = {media.name for media in scan.files}
+    gone = {
+        os.path.normcase(name): name for name in existing if name not in wanted
+    }
+    if not gone:
+        return
+    for media in scan.files:
+        if media.name in existing:
+            continue
+        old = gone.get(os.path.normcase(media.name))
+        if old is None:
+            continue
+        conn.execute(
+            "UPDATE photos SET name = ? WHERE folder_id = ? AND name = ?",
+            (media.name, folder_id, old),
+        )
+        existing[media.name] = existing.pop(old)
 
 
 def sync_folder_date(
@@ -361,8 +408,10 @@ def _sync_albums(conn, folder_id: int, document) -> None:
     # a mappa SAJÁT definícióit írjuk újra — így az ini-ből törölt album
     # akkor is kiesik, ha egy másik mappa még hivatkozik rá
     conn.execute("DELETE FROM albums WHERE folder_id = ?", (folder_id,))
+    # The orphan-membership prune is NOT done per folder: an album may be
+    # defined by a folder that is synced later. The caller (`sync_tree`,
+    # `sync_folder`) runs `_prune_albums` once the whole pass is done.
     if document is None:
-        _prune_albums(conn)
         return
 
     for album in albums_of(document):
@@ -395,7 +444,6 @@ def _sync_albums(conn, folder_id: int, document) -> None:
                 "INSERT OR IGNORE INTO photo_albums (photo_id, token, place) VALUES (?, ?, ?)",
                 (photo_id, token, photo_places.get(token)),
             )
-    _prune_albums(conn)
 
 
 def _prune_albums(conn) -> None:
