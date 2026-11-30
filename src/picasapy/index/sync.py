@@ -251,6 +251,7 @@ def sync_tree(
     done = 0
     new_total = 0
     cancelled = False
+    vanished: set[str] = set()
     for scan in scans:
         if should_stop is not None and should_stop():
             cancelled = True
@@ -265,6 +266,11 @@ def sync_tree(
             continue
         folder_result = _sync_folder(conn, scan)
         new_total += folder_result.new_count
+        if not scan.path.is_dir():
+            # The folder vanished between the walk and the write. Do not
+            # count it as seen: the prune below removes it (or marks it
+            # offline when the storage itself looks gone).
+            vanished.add(str(scan.path))
         if should_stop is not None and should_stop():
             # Az olvasás alatt változhatott a Mappakezelő kizárási
             # generációja. A jelen mappa még nem commitolt írásait eldobjuk,
@@ -283,7 +289,10 @@ def sync_tree(
         # takarítás viszont TILOS — a hívó (pl. remove_root) takarít, ha kell
         conn.commit()
         return
-    seen_paths = {str(scan.path) for scan in scans}
+    seen_paths = {str(scan.path) for scan in scans} - vanished
+    # Album definitions may live in any folder, so orphan memberships are
+    # only judged once every folder of this pass has been written.
+    _prune_albums(conn)
     if seen_paths or excluded_names or not _has_indexed_folders(conn, root_path):
         # Nem üres scan, vagy a gyökér az indexben is üres volt eddig, vagy
         # (#358) a scan a #349 NÉV-kizárólista miatt lett üres — ezekben az
@@ -432,4 +441,5 @@ def sync_folder(
         folder_result = _sync_folder(conn, scan)
         if (scan.files or scan.has_ini) and not folder_result.retry:
             _store_scan_state(conn, scan, filetype_signature)
+    _prune_albums(conn)
     conn.commit()

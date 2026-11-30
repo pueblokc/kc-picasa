@@ -176,11 +176,22 @@ def scan_tree(
     exclude_paths = tuple(Path(item).resolve() for item in exclude)
     filters = name_filters if name_filters is not None else default_name_filters()
     folders: list[FolderScan] = []
+    visited: set[tuple[int, int]] = set()
+    # Linked directories (symlink / junction) are walked only after every
+    # real directory, so a link that sorts first can never claim a real
+    # folder of the tree and make it look like a "cycle".
+    deferred: list[Path] = []
     _walk(
-        root_path, exclude_paths, skip, filters, folders, set(),
+        root_path, exclude_paths, skip, filters, folders, visited,
         excluded_names, hibas_bejegyzesek, kanonikus=True,
-        enabled_filetypes=enabled_filetypes,
+        enabled_filetypes=enabled_filetypes, deferred=deferred,
     )
+    while deferred:
+        _walk(
+            deferred.pop(0), exclude_paths, skip, filters, folders, visited,
+            excluded_names, hibas_bejegyzesek, kanonikus=False,
+            enabled_filetypes=enabled_filetypes, deferred=deferred,
+        )
     return tuple(sorted(folders, key=lambda f: f.path))
 
 
@@ -237,6 +248,7 @@ def _walk(
     hibas: list[HibasBejegyzes] | None = None,
     kanonikus: bool = False,
     enabled_filetypes: Collection[str] | None = None,
+    deferred: list[Path] | None = None,
 ) -> None:
     """Rekurzív scandir-bejárás; olvashatatlan mappát csendben kihagy
     (élő NAS-on a mappa el is tűnhet menet közben).
@@ -298,6 +310,9 @@ def _walk(
             if excluded_names is not None:
                 excluded_names.append(current / entry.name)
             continue
+        if deferred is not None and _entry_is_link(entry):
+            deferred.append(current / entry.name)
+            continue
         # #2543: az ÚTVONAL-előtagos kizárást itt NEM vizsgáljuk. A hívott
         # `_walk` az első két sorában pontosan ugyanezt teszi ugyanarra az
         # útvonalra — a kettő közül az egyik merő ismétlés volt, és mivel a
@@ -316,7 +331,18 @@ def _walk(
             # a kanonikusság csak NEM-symlink bejegyzésen öröklődik
             kanonikus=kanonikus and not _entry_is_symlink(entry),
             enabled_filetypes=enabled_filetypes,
+            deferred=deferred,
         )
+
+
+def _entry_is_link(entry: os.DirEntry) -> bool:
+    """Symlink or (Windows) junction."""
+    if _entry_is_symlink(entry):
+        return True
+    try:
+        return bool(getattr(entry, "is_junction", lambda: False)())
+    except OSError:
+        return True
 
 
 def _entry_is_symlink(entry: os.DirEntry) -> bool:
